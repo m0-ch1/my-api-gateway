@@ -34,6 +34,10 @@ async fn proxy_handler(
     client: Client<hyper_util::client::legacy::connect::HttpConnector, ProxyBody>,
     mut req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
+    let start = std::time::Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -66,6 +70,15 @@ async fn proxy_handler(
             build_error_response(StatusCode::BAD_REQUEST, "Bad Request")
         }
     };
+
+    info!(
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        latency_ms = start.elapsed().as_millis(),
+        "Handled request"
+    );
+
     Ok(response)
 }
 
