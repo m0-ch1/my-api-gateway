@@ -18,6 +18,7 @@ type BoxError = Box<dyn Error + Send + Sync>;
 type ProxyBody = BoxBody<Bytes, BoxError>;
 
 const BACKEND_AUTHORITY: &str = "127.0.0.1:8000";
+const MAX_BODY_SIZE: usize = 1024 * 1024;
 
 fn build_error_response(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
     Response::builder()
@@ -30,9 +31,33 @@ fn build_error_response(status: StatusCode, message: &'static str) -> Response<P
         .unwrap()
 }
 
+async fn read_body_with_limit<B>(body: B, max_size: usize) -> Result<Bytes, StatusCode>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    let limited_body = http_body_util::Limited::new(body, max_size);
+
+    match limited_body.collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) => {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                error!(max_size = max_size, "Request payload exceeded size limit");
+                Err(StatusCode::PAYLOAD_TOO_LARGE)
+            } else {
+                error!(error = ?err, "Failed to read request body");
+                Err(StatusCode::BAD_REQUEST)
+            }
+        }
+    }
+}
+
 async fn proxy_handler(
     client: Client<hyper_util::client::legacy::connect::HttpConnector, ProxyBody>,
-    mut req: Request<Incoming>,
+    req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
     let start = std::time::Instant::now();
     let method = req.method().clone();
@@ -42,33 +67,47 @@ async fn proxy_handler(
         .uri()
         .path_and_query()
         .map(|x| x.as_str())
-        .unwrap_or("/");
+        .unwrap_or("/")
+        .to_string();
+
+    let (parts, body) = req.into_parts();
 
     // http://127.0.0.1:8000/api/users?id=1
-    let response = match format!("http://{}{}", BACKEND_AUTHORITY, path_and_query).parse::<Uri>() {
-        Ok(backend_uri) => {
-            *req.uri_mut() = backend_uri;
-            req.headers_mut()
-                .insert(HOST, HeaderValue::from_static(BACKEND_AUTHORITY));
+    let response = match read_body_with_limit(body, MAX_BODY_SIZE).await {
+        Ok(body_bytes) => {
+            let proxy_req_body = Full::new(body_bytes)
+                .map_err(|never| match never {})
+                .boxed();
+            let mut req = Request::from_parts(parts, proxy_req_body);
 
-            let req = req.map(|b| b.map_err(|e| Box::new(e) as BoxError).boxed());
+            match format!("http://{}{}", BACKEND_AUTHORITY, path_and_query).parse::<Uri>() {
+                Ok(backend_uri) => {
+                    *req.uri_mut() = backend_uri;
+                    req.headers_mut()
+                        .insert(HOST, HeaderValue::from_static(BACKEND_AUTHORITY));
 
-            match client.request(req).await {
-                Ok(res) => {
-                    let (parts, body) = res.into_parts();
-                    let boxed_body = body.map_err(|e| Box::new(e) as BoxError).boxed();
-                    Response::from_parts(parts, boxed_body)
+                    match client.request(req).await {
+                        Ok(res) => {
+                            let (parts, body) = res.into_parts();
+                            let boxed_body = body.map_err(|e| Box::new(e) as BoxError).boxed();
+                            Response::from_parts(parts, boxed_body)
+                        }
+                        Err(err) => {
+                            error!(error = ?err, "Failed to connect to backend server");
+                            build_error_response(StatusCode::BAD_GATEWAY, "Bad Gateway")
+                        }
+                    }
                 }
                 Err(err) => {
-                    error!(error = ?err, "Failed to connect to backend server");
-                    build_error_response(StatusCode::BAD_GATEWAY, "Bad Gateway")
+                    error!(error = ?err, "Invalid URI constructed");
+                    build_error_response(StatusCode::BAD_REQUEST, "Bad Request")
                 }
             }
         }
-        Err(err) => {
-            error!(error = ?err, "Invalid URI constructed");
-            build_error_response(StatusCode::BAD_REQUEST, "Bad Request")
+        Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+            build_error_response(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large")
         }
+        Err(_) => build_error_response(StatusCode::BAD_REQUEST, "Bad Request"),
     };
 
     info!(
@@ -114,5 +153,37 @@ async fn main() -> Result<(), BoxError> {
                 error!(error = ?err, "Error serving connection");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_read_body_within_limit() {
+        let data = Bytes::from("1234567890");
+        let body = Full::new(data.clone());
+
+        let result = read_body_with_limit(body, 10).await;
+        assert_eq!(result, Ok(data));
+    }
+
+    #[tokio::test]
+    async fn test_read_body_exceeds_limit() {
+        let data = Bytes::from("12345678901");
+        let body = Full::new(data);
+
+        let result = read_body_with_limit(body, 10).await;
+        assert_eq!(result, Err(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+
+    #[tokio::test]
+    async fn test_read_body_empty() {
+        let data = Bytes::from("");
+        let body = Full::new(data.clone());
+
+        let result = read_body_with_limit(body, 10).await;
+        assert_eq!(result, Ok(data));
     }
 }
