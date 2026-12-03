@@ -1,9 +1,10 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{HOST, HeaderValue};
+use hyper::header::{HOST, HeaderMap, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
@@ -20,6 +21,11 @@ type ProxyBody = BoxBody<Bytes, BoxError>;
 const BACKEND_AUTHORITY: &str = "127.0.0.1:8000";
 const MAX_BODY_SIZE: usize = 1024 * 1024;
 
+const TRUSTED_PROXIES: &[IpAddr] = &[
+    IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+    IpAddr::V6(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)),
+];
+
 fn build_error_response(status: StatusCode, message: &'static str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
@@ -29,6 +35,23 @@ fn build_error_response(status: StatusCode, message: &'static str) -> Response<P
                 .boxed(),
         )
         .unwrap()
+}
+
+fn extract_client_ip(remote_ip: IpAddr, headers: &HeaderMap, trusted_proxies: &[IpAddr]) -> IpAddr {
+    if !trusted_proxies.contains(&remote_ip) {
+        return remote_ip;
+    }
+
+    if let Some(xff_str) = headers.get("x-forwarded-for").and_then(|h| h.to_str().ok()) {
+        for ip_str in xff_str.rsplit(',') {
+            if let Ok(parsed_ip) = IpAddr::from_str(ip_str.trim())
+                && !trusted_proxies.contains(&parsed_ip)
+            {
+                return parsed_ip;
+            }
+        }
+    }
+    remote_ip
 }
 
 async fn read_body_with_limit<B>(body: B, max_size: usize) -> Result<Bytes, StatusCode>
@@ -57,11 +80,14 @@ where
 
 async fn proxy_handler(
     client: Client<hyper_util::client::legacy::connect::HttpConnector, ProxyBody>,
+    remote_addr: SocketAddr,
     req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
     let start = std::time::Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+
+    let client_ip = extract_client_ip(remote_addr.ip(), req.headers(), TRUSTED_PROXIES);
 
     let path_and_query = req
         .uri()
@@ -70,7 +96,7 @@ async fn proxy_handler(
         .unwrap_or("/")
         .to_string();
 
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
 
     // http://127.0.0.1:8000/api/users?id=1
     let response = match read_body_with_limit(body, MAX_BODY_SIZE).await {
@@ -78,6 +104,13 @@ async fn proxy_handler(
             let proxy_req_body = Full::new(body_bytes)
                 .map_err(|never| match never {})
                 .boxed();
+
+            let xff_value = client_ip.to_string();
+            parts.headers.insert(
+                "x-forwarded-for",
+                HeaderValue::from_str(&xff_value).unwrap_or_else(|_| HeaderValue::from_static("")),
+            );
+
             let mut req = Request::from_parts(parts, proxy_req_body);
 
             match format!("http://{}{}", BACKEND_AUTHORITY, path_and_query).parse::<Uri>() {
@@ -113,6 +146,7 @@ async fn proxy_handler(
     info!(
         method = %method,
         path = %path,
+        client_ip = %client_ip,
         status = response.status().as_u16(),
         latency_ms = start.elapsed().as_millis(),
         "Handled request"
@@ -134,7 +168,7 @@ async fn main() -> Result<(), BoxError> {
     info!(address = %addr, "Reverse Proxy Listening on HTTP");
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, remote_addr) = listener.accept().await?;
         let io = TokioIo::new(stream);
 
         let client = client.clone();
@@ -145,7 +179,7 @@ async fn main() -> Result<(), BoxError> {
                     io,
                     service_fn(move |req| {
                         let client = client.clone();
-                        async move { proxy_handler(client, req).await }
+                        async move { proxy_handler(client, remote_addr, req).await }
                     }),
                 )
                 .await
@@ -185,5 +219,59 @@ mod tests {
 
         let result = read_body_with_limit(body, 10).await;
         assert_eq!(result, Ok(data));
+    }
+
+    #[test]
+    fn test_extract_client_ip_untrusted() {
+        let remote_ip = IpAddr::from_str("192.168.1.50").unwrap();
+        let trusted_list = vec![IpAddr::from_str("127.0.0.1").unwrap()];
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.50"));
+
+        let extracted = extract_client_ip(remote_ip, &headers, &trusted_list);
+        assert_eq!(extracted, remote_ip);
+    }
+
+    #[test]
+    fn test_extract_client_ip_trusted() {
+        let remote_ip = IpAddr::from_str("127.0.0.1").unwrap();
+        let trusted_list = vec![IpAddr::from_str("127.0.0.1").unwrap()];
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.50"));
+
+        let extracted = extract_client_ip(remote_ip, &headers, &trusted_list);
+        assert_eq!(extracted, IpAddr::from_str("203.0.113.50").unwrap());
+    }
+
+    #[test]
+    fn test_extract_client_ip_trusted_spoof_resistant() {
+        let remote_ip = IpAddr::from_str("127.0.0.1").unwrap();
+        let trusted_list = vec![
+            IpAddr::from_str("127.0.0.1").unwrap(),
+            IpAddr::from_str("10.0.0.1").unwrap(),
+        ];
+
+        let mut headers = HeaderMap::new();
+        // 1.1.1.1 はクライアントによる偽装、203.0.113.50 が真のクライアント、10.0.0.1 は信頼済み内部プロキシ
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.50, 10.0.0.1"),
+        );
+
+        let extracted = extract_client_ip(remote_ip, &headers, &trusted_list);
+        assert_eq!(extracted, IpAddr::from_str("203.0.113.50").unwrap());
+    }
+
+    #[test]
+    fn test_extract_client_ip_trusted_no_header() {
+        let remote_ip = IpAddr::from_str("127.0.0.1").unwrap();
+        let trusted_list = vec![IpAddr::from_str("127.0.0.1").unwrap()];
+
+        let headers = HeaderMap::new();
+
+        let extracted = extract_client_ip(remote_ip, &headers, &trusted_list);
+        assert_eq!(extracted, remote_ip);
     }
 }
